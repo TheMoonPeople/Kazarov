@@ -36,7 +36,12 @@ void ArenaRequireOneAbove4GiB(const void *const *bases, std::size_t count);
 // the one nearest an address inside the image is the one that was truncated. Exact wherever the
 // image sits.
 inline std::uintptr_t WidenNear(std::uintptr_t anchor, std::uint32_t low) {
-    constexpr std::uintptr_t kWindow = std::uintptr_t{1} << 32;
+    if constexpr (sizeof(std::uintptr_t) == 4) {
+        // 32-bit hosts (the PS Vita): an address is its low 32 bits, as on the PS2. Nothing was lost.
+        (void)anchor;
+        return low;
+    }
+    constexpr std::uintptr_t kWindow = static_cast<std::uintptr_t>(std::uint64_t{1} << (sizeof(std::uintptr_t) == 4 ? 0 : 32));
     std::uintptr_t           candidate = (anchor & ~(kWindow - 1)) | low;
     if (candidate > anchor && candidate - anchor > kWindow / 2 && candidate >= kWindow) {
         candidate -= kWindow;

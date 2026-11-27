@@ -79,6 +79,12 @@ bool ArenaContains(const void *pointer) {
 }
 
 void ArenaRequireOneAbove4GiB(const void *const *bases, std::size_t count) {
+    if constexpr (sizeof(void *) == 4) {
+        // A 32-bit host (the PS Vita) has no address above 4 GiB and truncates nothing.
+        (void)bases;
+        (void)count;
+        return;
+    }
 #ifndef NDEBUG
     for (std::size_t i = 0; i < count; i++) {
         if (IsAbove4GiB(bases[i])) {
