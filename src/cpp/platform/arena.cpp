@@ -57,7 +57,12 @@ unsigned char *ArenaBlock(const void *owner, std::size_t bytes, std::size_t lead
             return block.memory.base;
         }
         ArenaMemoryZero(block.memory);
+#ifdef __vita__
+        // No room to keep the old block for pointers the game may still hold into it.
+        ArenaMemoryUnmap(block.memory);
+#else
         g_retired.push_back(block);
+#endif
         block = MapBlock(owner, bytes, lead);
         CheckSomeBlockHigh();
         return block.memory.base;

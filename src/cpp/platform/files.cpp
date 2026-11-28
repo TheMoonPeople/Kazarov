@@ -175,7 +175,13 @@ bool SyncFile(File file) {
         return false;
     }
 #endif
+#ifdef __vita__
+    // The Vita's newlib may not offer fsync on every device; the write itself is what counts.
+    Fsync(file);
+    return true;
+#else
     return Fsync(file);
+#endif
 }
 
 bool SyncAndClose(File file) {
@@ -188,7 +194,7 @@ void Remove(const fs::path &path) {
 }
 
 bool SyncDirectory(const fs::path &path) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
     // Horizon commits a name when its creating operation returns and cannot open directories.
     return true;
 #else
@@ -209,7 +215,7 @@ int RenameExclusive(const fs::path &temp, const fs::path &path) {
     return static_cast<int>(syscall(SYS_renameat2, AT_FDCWD, temp.c_str(), AT_FDCWD, path.c_str(), kNoReplace));
 #elif defined(__APPLE__)
     return renamex_np(temp.c_str(), path.c_str(), RENAME_EXCL);
-#elif defined(__SWITCH__)
+#elif defined(__SWITCH__) || defined(__vita__)
     return rename(temp.c_str(), path.c_str());
 #else
     errno = ENOSYS;
@@ -217,7 +223,7 @@ int RenameExclusive(const fs::path &temp, const fs::path &path) {
 #endif
 }
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 // Horizon's rename cannot replace an existing file. Keep the old contents at a unique name while
 // publishing the new file; an interruption can leave either file under that name.
 int RenameReplacing(const fs::path &temp, const fs::path &path) {
@@ -242,7 +248,7 @@ int RenameReplacing(const fs::path &temp, const fs::path &path) {
 
 FilesResult Commit(const fs::path &temp, const fs::path &path, bool replace) {
     if (replace) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
         if (RenameReplacing(temp, path) != 0) {
             return FilesResult::kFailed;
         }

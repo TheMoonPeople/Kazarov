@@ -1,6 +1,7 @@
 #include "audio/vag.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace audio {
 
@@ -51,6 +52,16 @@ VagSample DecodeVag(std::span<const std::uint8_t> data) {
             break;
         }
     }
+#ifdef __vita__
+    {
+        static std::size_t total = 0, reported = 0;
+        total += result.pcm.capacity() * sizeof(std::int16_t);
+        if (total >= reported + 8 * 1024 * 1024) {
+            reported = total;
+            std::fprintf(stderr, "audio: %lu KB of samples decoded so far (not counting frees)\n", static_cast<unsigned long>(total / 1024));
+        }
+    }
+#endif
     if (result.loop_start >= static_cast<int>(result.pcm.size())) {
         result.loops = false;
     }

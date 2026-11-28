@@ -9,12 +9,19 @@
 // for: the game sizes many allocations with the host's sizeof, which grows
 // with 8-byte pointers.
 #ifdef __vita__
-// The PS Vita is 32-bit like the PS2, so the game's structures keep their retail sizes; twice retail
-// leaves room for the port's own additions while fitting the Vita's ~325 MB.
-constexpr int kArenaHeadroom = 2;
+// The PS Vita is 32-bit like the PS2, so the game's structures keep their retail sizes.
+// The PS Vita is short of memory: one and a half times retail, the port's additions fit in the half.
+constexpr int kArenaHeadroom = 3;
+constexpr int kArenaHeadroomDivisor = 2;
 #else
 constexpr int kArenaHeadroom = 4;
+constexpr int kArenaHeadroomDivisor = 1;
 #endif
+
+// quads scaled by the headroom.
+constexpr int ArenaScale(int quads) {
+    return static_cast<int>(static_cast<long long>(quads) * kArenaHeadroom / kArenaHeadroomDivisor);
+}
 
 // A zeroed, 64-byte aligned block of at least `bytes`, with `lead` usable
 // bytes before it, kept for `owner` and handed back to it while it fits. An
