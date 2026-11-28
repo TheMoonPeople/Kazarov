@@ -27,7 +27,15 @@ void VagDecoder::DecodeBlock(const std::uint8_t *block, std::int16_t *out) {
 VagSample DecodeVag(std::span<const std::uint8_t> data) {
     VagSample result;
     VagDecoder decoder;
-    const std::size_t blocks = data.size() / kVagBlockBytes;
+    // `data` usually runs to the end of the whole sound bank, so find this sample's own end (the
+    // loop-end flag) before reserving; reserving for the rest of the bank wasted many megabytes.
+    std::size_t blocks = data.size() / kVagBlockBytes;
+    for (std::size_t b = 0; b < blocks; b++) {
+        if (data[b * kVagBlockBytes + 1] & kVagLoopEnd) {
+            blocks = b + 1;
+            break;
+        }
+    }
     result.pcm.reserve(blocks * kVagBlockSamples);
     for (std::size_t b = 0; b < blocks; b++) {
         const std::uint8_t *block = data.data() + b * kVagBlockBytes;

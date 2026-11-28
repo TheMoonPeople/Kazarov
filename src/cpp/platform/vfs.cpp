@@ -114,13 +114,9 @@ bool ReadHostInto(const fs::path &path, void *buffer, std::size_t size) {
  * Visits every regular file below root with its '/'-separated relative name, following directory links.
  */
 void WalkFiles(const fs::path &root, const std::function<void(std::string, fs::path)> &visit) {
-    std::error_code                  error;
-    fs::recursive_directory_iterator it(root, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, error);
-    for (const fs::recursive_directory_iterator end; !error && it != end; it.increment(error)) {
-        std::error_code entry_error;
-        if (it->is_regular_file(entry_error) && !entry_error) {
-            visit(Utf8(it->path().lexically_relative(root)), it->path());
-        }
+    for (auto &file : ListFiles(root)) {
+        auto path = root / FromUtf8(file.relative);
+        visit(std::move(file.relative), std::move(path));
     }
 }
 
@@ -573,6 +569,61 @@ void SetBase(std::shared_ptr<const Mount> mount) {
 std::shared_ptr<const Mount> Base() {
     const std::lock_guard lock(base_mutex);
     return base_mount;
+}
+
+namespace {
+
+constexpr const char *kFileIndexName = ".kazarov-file-index";
+
+std::vector<ListedFile> WalkForList(const fs::path &root) {
+    std::vector<ListedFile>          files;
+    std::error_code                  error;
+    fs::recursive_directory_iterator it(root, fs::directory_options::follow_directory_symlink | fs::directory_options::skip_permission_denied, error);
+    for (const fs::recursive_directory_iterator end; !error && it != end; it.increment(error)) {
+        std::error_code entry_error;
+        if (it->is_regular_file(entry_error) && !entry_error) {
+            auto relative = Utf8(it->path().lexically_relative(root));
+            if (relative == kFileIndexName) {
+                continue;
+            }
+            files.push_back({std::move(relative), static_cast<std::uint64_t>(it->file_size(entry_error))});
+        }
+    }
+    return files;
+}
+
+} // namespace
+
+std::vector<ListedFile> ListFiles(const fs::path &root) {
+#ifdef __vita__
+    const auto index_path = root / kFileIndexName;
+    if (std::ifstream in(index_path); in) {
+        std::vector<ListedFile> files;
+        std::string             line;
+        while (std::getline(in, line)) {
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos) {
+                continue;
+            }
+            ListedFile file;
+            file.size = std::strtoull(line.c_str(), nullptr, 10);
+            file.relative = line.substr(tab + 1);
+            files.push_back(std::move(file));
+        }
+        if (!files.empty()) {
+            return files;
+        }
+    }
+    auto files = WalkForList(root);
+    if (std::ofstream out(index_path); out) {
+        for (const auto &file : files) {
+            out << file.size << '\t' << file.relative << '\n';
+        }
+    }
+    return files;
+#else
+    return WalkForList(root);
+#endif
 }
 
 } // namespace vfs

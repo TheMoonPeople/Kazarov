@@ -12,6 +12,21 @@
 
 namespace vfs {
 
+/** A regular file below a root: its '/'-separated relative name and its size in bytes. */
+struct ListedFile {
+    std::string   relative;
+    std::uint64_t size = 0;
+};
+
+/**
+ * Every regular file below root, following directory links. On hosts with slow file metadata (the
+ * PS Vita, where a walk of the extracted disc takes minutes) the first walk is saved to
+ * root/.kazarov-file-index and later calls read that instead; deleting the file makes the next call
+ * walk again. Elsewhere this always walks.
+ */
+std::vector<ListedFile> ListFiles(const std::filesystem::path &root);
+
+
 /**
  * Locates a stored entry's bytes inside its container file, for readers that stream them directly.
  */

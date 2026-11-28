@@ -8,7 +8,13 @@
 // Every arena the port carves gets this many times the quadwords retail asked
 // for: the game sizes many allocations with the host's sizeof, which grows
 // with 8-byte pointers.
+#ifdef __vita__
+// The PS Vita is 32-bit like the PS2, so the game's structures keep their retail sizes; twice retail
+// leaves room for the port's own additions while fitting the Vita's ~325 MB.
+constexpr int kArenaHeadroom = 2;
+#else
 constexpr int kArenaHeadroom = 4;
+#endif
 
 // A zeroed, 64-byte aligned block of at least `bytes`, with `lead` usable
 // bytes before it, kept for `owner` and handed back to it while it fits. An
