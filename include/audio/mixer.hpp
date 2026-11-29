@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -141,6 +143,12 @@ private:
 
     void Message(Port &port, std::uint8_t status, std::uint8_t data1, std::uint8_t data2);
 
+    // Calls that change the sound from the game thread are queued and applied by the render, so the
+    // game never waits for a render to finish; every other locked call applies the queue first.
+    void Defer(std::function<void()> fn);
+    void DrainQueued();
+    void HsMessageLocked(int port, std::span<const std::uint8_t> message);
+
     void Controller(Port &port, int channel, int controller, int value);
 
     const Bank *ChannelBank(const Port &port, int channel) const;
@@ -163,6 +171,9 @@ private:
 
     int                          rate_;
     mutable std::mutex           mutex_;
+    std::mutex                         queue_mutex_;
+    std::vector<std::function<void()>> queued_;
+    std::array<std::atomic<int>, kPorts> volumes_{};
     Synth                        synth_;
     std::array<Port, kPorts>     ports_;
     std::array<Reverb, kCores>   reverbs_;

@@ -33,8 +33,24 @@ bool ValidPort(int port) {
 
 } // namespace
 
+void Mixer::Defer(std::function<void()> fn) {
+    std::lock_guard lock(queue_mutex_);
+    queued_.push_back(std::move(fn));
+}
+
+// Called with mutex_ held.
+void Mixer::DrainQueued() {
+    std::vector<std::function<void()>> pending;
+    {
+        std::lock_guard lock(queue_mutex_);
+        pending.swap(queued_);
+    }
+    for (auto &fn : pending) fn();
+}
+
 void Mixer::Reset() {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     for (Voice &voice : synth_.Voices()) {
         voice.active = false;
         voice.envelope.Kill();
@@ -50,6 +66,7 @@ void Mixer::Reset() {
         port.stream_playing = false;
         port.channels = {};
         port.volume = 0;
+        volumes_[port.index].store(0);
         port.attribute = 0;
         port.effect_volume = 127;
         port.effect_pan = 64;
@@ -66,6 +83,7 @@ void Mixer::BindBank(int port, std::shared_ptr<const Bank> bank) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     // A voice reads its bank's decoded samples; rebinding must not leave one pointing into a
     // bank about to be freed.
     for (Voice &voice : synth_.Voices()) {
@@ -87,6 +105,7 @@ void Mixer::BindBank(int port, int bank_no, std::shared_ptr<const Bank> bank) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     Port           &p = ports_[port];
     const bool      was_bound = p.banks[bank_no] != nullptr;
     if (was_bound) {
@@ -106,6 +125,7 @@ void Mixer::SetSequence(int port, std::shared_ptr<const SqFile> file) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].stream.reset();
     ports_[port].pending_stream.reset();
     ports_[port].pending_playing = false;
@@ -119,6 +139,7 @@ void Mixer::SetStream(int port, std::shared_ptr<const PcmTrack> track) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].stream = std::move(track);
     ports_[port].pending_stream.reset();
     ports_[port].pending_playing = false;
@@ -131,6 +152,7 @@ void Mixer::SetPendingStream(int port, std::shared_ptr<const PendingTrack> reque
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].pending_stream = std::move(request);
     ports_[port].pending_playing = false;
     ports_[port].pending_seconds = 0;
@@ -141,6 +163,7 @@ void Mixer::Rewind(int port, int song) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].stream_position = ports_[port].stream != nullptr ? static_cast<double>(ports_[port].stream->start) : 0.0;
     ports_[port].sequencer.Rewind(song);
     ports_[port].pending_seconds = 0;
@@ -152,6 +175,7 @@ void Mixer::Play(int port) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].pending_playing = true;
     if (ports_[port].stream != nullptr) {
         ports_[port].stream_playing = true;
@@ -165,6 +189,7 @@ void Mixer::Stop(int port) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].stream_playing = false;
     ports_[port].pending_playing = false;
     ports_[port].sequencer.Stop();
@@ -186,16 +211,15 @@ void Mixer::SetVolume(int port, int volume) {
     if (!ValidPort(port)) {
         return;
     }
-    std::lock_guard lock(mutex_);
-    ports_[port].volume = volume;
+    volumes_[port].store(volume);
+    Defer([this, port, volume] { ports_[port].volume = volume; });
 }
 
 int Mixer::Volume(int port) const {
     if (!ValidPort(port)) {
         return 0;
     }
-    std::lock_guard lock(mutex_);
-    return ports_[port].volume;
+    return volumes_[port].load();
 }
 
 void Mixer::SetAttribute(int port, int attribute) {
@@ -203,6 +227,7 @@ void Mixer::SetAttribute(int port, int attribute) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ports_[port].attribute = attribute;
 }
 
@@ -216,6 +241,7 @@ int Mixer::Attribute(int port) const {
 
 void Mixer::SetStereo(bool stereo) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     stereo_ = stereo;
 }
 
@@ -229,6 +255,7 @@ void Mixer::SetReverb(int core, int mode, int depth) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     reverbs_[core].SetMode(mode);
     // The game writes depth << 8 into a 15-bit effect volume.
     reverbs_[core].SetDepth(std::clamp(depth, 0, 127) / 127.0f);
@@ -236,11 +263,13 @@ void Mixer::SetReverb(int core, int mode, int depth) {
 
 void Mixer::SetReverbEnabled(bool enabled) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     reverb_enabled_ = enabled;
 }
 
 void Mixer::SetMasterGain(float gain) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     master_ = gain;
 }
 
@@ -249,6 +278,7 @@ void Mixer::SetCoreVolume(int core, float volume) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     core_volume_[core] = volume;
 }
 
@@ -265,6 +295,7 @@ void Mixer::AddStreamChannel(StreamChannel *channel) {
         return;
     }
     std::lock_guard lock(mutex_);
+    DrainQueued();
     if (std::find(stream_channels_.begin(), stream_channels_.end(), channel) == stream_channels_.end()) {
         stream_channels_.push_back(channel);
     }
@@ -272,11 +303,13 @@ void Mixer::AddStreamChannel(StreamChannel *channel) {
 
 void Mixer::RemoveStreamChannel(StreamChannel *channel) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     std::erase(stream_channels_, channel);
 }
 
 void Mixer::KeyOffCore(int core) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     ForVoices([&](const Voice &v) { return v.Core() == core; }, [&](Voice &v) { ReleaseVoice(v); });
 }
 
@@ -284,15 +317,18 @@ void Mixer::ShortMessage(int port, std::uint32_t message) {
     if (!ValidPort(port)) {
         return;
     }
-    std::lock_guard lock(mutex_);
-    Message(ports_[port], message & 0xFF, (message >> 8) & 0x7F, (message >> 16) & 0x7F);
+    Defer([this, port, message] { Message(ports_[port], message & 0xFF, (message >> 8) & 0x7F, (message >> 16) & 0x7F); });
 }
 
 void Mixer::HsMessage(int port, std::span<const std::uint8_t> message) {
     if (!ValidPort(port) || message.size() < 4) {
         return;
     }
-    std::lock_guard lock(mutex_);
+    std::vector<std::uint8_t> copy(message.begin(), message.end());
+    Defer([this, port, copy = std::move(copy)] { HsMessageLocked(port, copy); });
+}
+
+void Mixer::HsMessageLocked(int port, std::span<const std::uint8_t> message) {
     Port           &p = ports_[port];
     if (message[0] == 0xF9) {
         if (message[1] == 0) {
@@ -653,9 +689,11 @@ void Mixer::RenderStreams(float *out, int frames) {
 
 void Mixer::Render(float *out, int frames) {
     std::lock_guard lock(mutex_);
+    DrainQueued();
     std::fill(out, out + frames * 2, 0.0f);
     float *sends[kCores] = {core_buffers_[0].data(), core_buffers_[1].data()};
     while (frames > 0) {
+        DrainQueued();
         int block = std::min(frames, kBlock);
         for (Port &port : ports_) {
             if (port.pending_stream && port.pending_playing &&

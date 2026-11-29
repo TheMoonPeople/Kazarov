@@ -1,3 +1,6 @@
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
 #include "platform/audio.hpp"
 
 #include <SDL3/SDL.h>
@@ -16,7 +19,13 @@
 
 namespace {
 
+#ifdef __vita__
+// Short chunks: the mixer holds its lock while it renders one, and the game thread's sound calls wait
+// for it.
+constexpr int kChunkFrames = 256;
+#else
 constexpr int kChunkFrames = 1024;
+#endif
 
 SDL_AudioStream   *g_stream = nullptr;
 AudioRenderFn      g_render = nullptr;
@@ -69,6 +78,14 @@ Upmix              g_upmix;
 std::vector<float> g_wide;
 
 void SDLCALL Feed(void *, SDL_AudioStream *stream, int additional_amount, int) {
+#ifdef __vita__
+    // The mixer on the third core, off the game's (0) and the GL thread's (1).
+    static bool placed = false;
+    if (!placed) {
+        placed = true;
+        sceKernelChangeThreadCpuAffinityMask(0, SCE_KERNEL_CPU_MASK_USER_2);
+    }
+#endif
     const int channels = g_surround ? 6 : 2;
     int       frames = additional_amount / static_cast<int>(sizeof(float) * channels);
     while (frames > 0) {
