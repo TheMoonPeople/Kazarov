@@ -1433,15 +1433,22 @@ TEST(GfxGpuMeshDc2, Prog0ZeroSourceAlphaMetadataReplayAndPipelineLifetimes) {
     } restore;
 
     ASSERT_EQ(SetEnv("KZ_FOG_NEAR_SAFE", "0", 1), 0);
-    for (bool prewarm : {false, true}) {
-        SCOPED_TRACE(prewarm);
+    bool can_prewarm = false;
+    for (bool eager : {false, true}) {
+        SCOPED_TRACE(eager);
+        const bool prewarm = eager && can_prewarm;
         ASSERT_EQ(SetEnv("KZ_PIPELINE_PREWARM", prewarm ? "1" : "0", 1), 0);
         {
             GfxFixture fixture(kWidth, kHeight, 1, Prog0Options());
+            can_prewarm = gfx::detail::g.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
             ASSERT_NE(gfx::detail::g.prog0_zero_source_alpha_pipeline, VK_NULL_HANDLE);
             const auto base = gfx::detail::g.prog0_zero_source_alpha_base;
             ASSERT_LT(base, gfx::detail::g.pipelines.size());
             EXPECT_EQ(gfx::detail::g.pipelines[base] != VK_NULL_HANDLE, prewarm);
+            if (eager && !prewarm) {
+                // Software Vulkan cannot prewarm the full catalog within CI resources.
+                ASSERT_NE(gfx::detail::PipelineByIndex(base), VK_NULL_HANDLE);
+            }
             auto vertices = ScreenVertices({0, 0, 1});
             auto mesh = gfx::CreateMesh(vertices, kTriangle);
             ASSERT_TRUE(gfx::detail::LookupMesh(mesh)->bounded_uv_inputs);
@@ -1562,15 +1569,21 @@ TEST(GfxGpuMeshDc2, Prog0GuardedZeroAlphaRecordedUpdatesAndPipelineLifetimes) {
 
     ASSERT_EQ(SetEnv("KZ_FOG_NEAR_SAFE", "1", 1), 0);
     ASSERT_EQ(SetEnv("KZ_PROG0_FOG_NEAR_SAFE", "1", 1), 0);
-    for (bool prewarm : {false, true}) {
-        SCOPED_TRACE(prewarm);
+    bool can_prewarm = false;
+    for (bool eager : {false, true}) {
+        SCOPED_TRACE(eager);
+        const bool prewarm = eager && can_prewarm;
         ASSERT_EQ(SetEnv("KZ_PIPELINE_PREWARM", prewarm ? "1" : "0", 1), 0);
         {
             GfxFixture fixture(kWidth, kHeight, 1, Prog0Options());
+            can_prewarm = gfx::detail::g.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
             ASSERT_NE(gfx::detail::g.prog0_guarded_zero_alpha_pipeline, VK_NULL_HANDLE);
             const auto base = gfx::detail::g.prog0_mode1_fog_base;
             ASSERT_LT(base, gfx::detail::g.pipelines.size());
             EXPECT_EQ(gfx::detail::g.pipelines[base] != VK_NULL_HANDLE, prewarm);
+            if (eager && !prewarm) {
+                ASSERT_NE(gfx::detail::PipelineByIndex(base), VK_NULL_HANDLE);
+            }
             auto vertices = ScreenVertices({0, 0, 1});
             auto mesh = gfx::CreateMesh(vertices, kTriangle);
             ASSERT_TRUE(gfx::detail::LookupMesh(mesh)->bounded_uv_inputs);
@@ -3682,6 +3695,7 @@ TEST(GfxGpuMeshDc2, FragmentInvocationQueriesPreservePixelsAndWindowOwnership) {
      */
     struct SettingsRestore {
         EnvSnapshot diagnostic = SaveEnv("KZ_PERF_FRAGMENT_INVOCATIONS"); /**< Caller diagnostic policy. */
+        EnvSnapshot phases = SaveEnv("KZ_PERF_FRAME_PHASES");             /**< Caller frame phase reporting policy. */
         EnvSnapshot fog = SaveEnv("KZ_FOG_NEAR_SAFE");                    /**< Caller parent fog policy. */
         EnvSnapshot prog0 = SaveEnv("KZ_PROG0_FOG_NEAR_SAFE");            /**< Caller Prog0 policy. */
         EnvSnapshot split = SaveEnv("KZ_PERF_SPLIT_REPLAY_SUBMIT");       /**< Caller split submission policy. */
@@ -3692,6 +3706,7 @@ TEST(GfxGpuMeshDc2, FragmentInvocationQueriesPreservePixelsAndWindowOwnership) {
          */
         ~SettingsRestore() {
             RestoreEnv(diagnostic);
+            RestoreEnv(phases);
             RestoreEnv(fog);
             RestoreEnv(prog0);
             RestoreEnv(split);
@@ -3699,6 +3714,7 @@ TEST(GfxGpuMeshDc2, FragmentInvocationQueriesPreservePixelsAndWindowOwnership) {
         }
     } restore;
 
+    ASSERT_EQ(SetEnv("KZ_PERF_FRAME_PHASES", "1", 1), 0);
     ASSERT_EQ(SetEnv("KZ_FOG_NEAR_SAFE", "1", 1), 0);
     ASSERT_EQ(SetEnv("KZ_PROG0_FOG_NEAR_SAFE", "1", 1), 0);
     ASSERT_EQ(SetEnv("KZ_PERF_SPLIT_REPLAY_SUBMIT", "1", 1), 0);
@@ -5268,12 +5284,14 @@ namespace {
 void CheckSharedRgbLifetimes(bool unlit_vertex) {
     SharedRgbPolicies                 policies;
     std::vector<std::vector<uint8_t>> reference;
+    bool                             can_prewarm = false;
     for (unsigned lifetime = 0; lifetime < 4; ++lifetime) {
         const bool enabled = lifetime == 1 || lifetime == 2;
         ASSERT_EQ(SetEnv("KZ_PROG0_SHARED_RGB", unlit_vertex || enabled ? "1" : "0", 1), 0);
         ASSERT_EQ(SetEnv("KZ_PROG0_UNLIT_VERTEX", unlit_vertex && enabled ? "1" : "0", 1), 0);
-        ASSERT_EQ(SetEnv("KZ_PIPELINE_PREWARM", lifetime == 2 ? "1" : "0", 1), 0);
+        ASSERT_EQ(SetEnv("KZ_PIPELINE_PREWARM", lifetime == 2 && can_prewarm ? "1" : "0", 1), 0);
         GfxFixture fixture(kWidth, kHeight, 1, Prog0Options());
+        can_prewarm = gfx::detail::g.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
         auto &selected = unlit_vertex ? gfx::detail::g.prog0_unlit_vertex_selected : gfx::detail::g.prog0_shared_rgb_selected;
         const auto &pipelines = unlit_vertex ? gfx::detail::g.prog0_unlit_vertex_pipelines : gfx::detail::g.prog0_shared_rgb_pipelines;
         EXPECT_EQ(gfx::detail::g.prog0_unlit_vertex, unlit_vertex && enabled);
@@ -6094,11 +6112,13 @@ TEST(GfxGpuMeshDc2, GuardedZeroSamplesPreserveStateCoverageAndRestoration) {
 TEST(GfxGpuMeshDc2, GuardedZeroSamplesBoundEpochsFencesAndLifetimes) {
     SharedRgbPolicies     parent;
     GuardedSamplePolicies policies;
+    bool                  can_prewarm = false;
     for (bool eager : {false, true}) {
         AlphaTraceTestInput input(false, true, 1, true, false, true);
         SetEnv("KZ_PERF_GUARDED_ZERO_SAMPLES", "1", 1);
-        SetEnv("KZ_PIPELINE_PREWARM", eager ? "1" : "0", 1);
+        SetEnv("KZ_PIPELINE_PREWARM", eager && can_prewarm ? "1" : "0", 1);
         GfxFixture          fixture(kWidth, kHeight, 1, Prog0Options());
+        can_prewarm = gfx::detail::g.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
         GuardedSampleFamily family;
         if (!gfx::detail::g.guarded_samples_supported) {
             GTEST_SKIP() << "Precise occlusion unavailable; bounded count witness not executed";

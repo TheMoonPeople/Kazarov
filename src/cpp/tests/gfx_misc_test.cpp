@@ -1685,7 +1685,7 @@ TEST(GfxMisc, NearSafeFogRequiresAGradientAndValidClamp) {
     EXPECT_FALSE(gfx::detail::MeshFogIsNearSafe(good, bad));
 }
 
-TEST(GfxMisc, MeshBoundsFollowTheFlagAndAreInvalidatedByUpdates) {
+TEST(GfxMisc, MeshBoundsAreComputedAndInvalidatedByUpdates) {
     GfxFixture fixture;
     auto       vertex = [](float x, float y, float z) {
         gfx::Vertex3D v{};
@@ -1696,18 +1696,14 @@ TEST(GfxMisc, MeshBoundsFollowTheFlagAndAreInvalidatedByUpdates) {
     };
     std::vector<gfx::Vertex3D> vertices = {vertex(-1, 2, 3), vertex(4, -5, 6), vertex(0, 0, -7)};
     const uint32_t             indices[] = {0, 1, 2};
-    // Bounds follow this renderer instance's effective fog policy.
-    const bool enabled = gfx::detail::NearSafeFogEnabled();
-    auto       known = [](gfx::MeshHandle handle) { return gfx::detail::LookupMesh(handle)->bounds_known; };
+    auto known = [](gfx::MeshHandle handle) { return gfx::detail::LookupMesh(handle)->bounds_known; };
 
     gfx::MeshHandle mesh = gfx::CreateMesh(vertices, indices);
     ASSERT_NE(mesh, gfx::kNullMesh);
-    EXPECT_EQ(known(mesh), enabled);
-    if (enabled) {
-        const gfx::detail::Mesh *m = gfx::detail::LookupMesh(mesh);
-        EXPECT_EQ(m->bounds_min, (std::array<float, 3>{-1, -5, -7}));
-        EXPECT_EQ(m->bounds_max, (std::array<float, 3>{4, 2, 6}));
-    }
+    EXPECT_TRUE(known(mesh));
+    const gfx::detail::Mesh *m = gfx::detail::LookupMesh(mesh);
+    EXPECT_EQ(m->bounds_min, (std::array<float, 3>{-1, -5, -7}));
+    EXPECT_EQ(m->bounds_max, (std::array<float, 3>{4, 2, 6}));
 
     // A direct update drops the proof and nothing recomputes it.
     ASSERT_TRUE(gfx::UpdateMeshVertices(mesh, 0, std::span(vertices).first(1)));
@@ -1716,12 +1712,12 @@ TEST(GfxMisc, MeshBoundsFollowTheFlagAndAreInvalidatedByUpdates) {
     // A recorded update does so when it is replayed.
     gfx::MeshHandle second = gfx::CreateMesh(vertices, indices);
     ASSERT_NE(second, gfx::kNullMesh);
-    EXPECT_EQ(known(second), enabled);
+    EXPECT_TRUE(known(second));
     gfx::BeginRecording();
     ASSERT_TRUE(gfx::UpdateMeshVertices(second, 1, std::span(vertices).subspan(1, 1)));
     gfx::DisplayListRef list = gfx::EndRecording();
     ASSERT_TRUE(list != nullptr);
-    EXPECT_EQ(known(second), enabled);
+    EXPECT_TRUE(known(second));
     gfx::RenderOptions options;
     options.canonical = true;
     ASSERT_TRUE(gfx::RenderList(*list, 1.0f, options));
