@@ -241,6 +241,9 @@ void InputSetTouchOverlay(const InputTouchOverlayState &state);
 // Whether the on-screen gamepad is to be shown: while no gamepad, keyboard or mouse is connected and
 // no key or mouse button is held. InputPoll updates it.
 bool InputTouchOverlayVisible();
+// Turns the camera as mouse motion does, in radians (yaw above zero turns right, pitch above zero looks
+// up), for the on-screen gamepad's swipe look. It joins the next read of pad 0's mouse look.
+void InputAddTouchLook(float yaw, float pitch);
 #endif
 
 // The family of button symbols that matches the device last used: keyboard and mouse after a key,

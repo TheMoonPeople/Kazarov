@@ -339,6 +339,13 @@ double PipelineCompileSeconds();
 float  RenderScale();
 // Recreates every render target at the new scale, carrying its contents over.
 void SetRenderScale(float scale);
+// The main scene's raster height cap (RendererConfig::main_height_limit), live; 0 draws at the output's size.
+// Like SetRenderScale it must run between frames, and does nothing otherwise.
+void     SetMainHeightLimit(uint32_t limit);
+uint32_t MainHeightLimit();
+// How a main raster capped below the output reaches it: AMD FSR 1 (EASU, then RCAS at sharpness 0..1, 0 skipping
+// it) where fsr is set and the device has push descriptors, else a smooth blit. Callable from any thread.
+void SetUpscaler(bool fsr, float sharpness);
 // Outside a frame; frame targets are recreated for the new aspect, carrying their logical frame over.
 void        SetFrameLayout(const FrameLayout &layout);
 FrameLayout CurrentFrameLayout();

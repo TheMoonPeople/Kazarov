@@ -42,6 +42,9 @@ extern "C" {
 #include "gfx/displaylist.hpp"
 #include "gfx/profile.hpp"
 #include "kazarov/log.hpp"
+#include "shaders/fsr.vert.spv.hpp"
+#include "shaders/fsr_easu.frag.spv.hpp"
+#include "shaders/fsr_rcas.frag.spv.hpp"
 
 #ifdef __SWITCH__
 namespace {
@@ -4144,6 +4147,12 @@ void RendererInit(SDL_Window *window, const RendererConfig &config) {
     StartRenderThread(g.config.render_thread);
 }
 
+namespace detail {
+namespace {
+void FsrDestroy();
+} // namespace
+} // namespace detail
+
 void RendererShutdown() {
     if (DeviceThreadAllowed() && g.canonical_commit_pending) {
         Error("RendererShutdown inside a canonical retirement callback");
@@ -4228,6 +4237,7 @@ void RendererShutdown() {
         g.scope_pool = VK_NULL_HANDLE;
     }
     g.timestamps_checked = false;
+    detail::FsrDestroy();
     DestroyMainTargets();
     DestroySwapchainResources();
     if (g.swapchain.handle != VK_NULL_HANDLE) {
@@ -4482,6 +4492,295 @@ uint64_t WritePresentMarker(VkCommandBuffer cmd, VkImage swapchain) {
     return sequence;
 }
 
+// AMD FSR 1 for a main raster capped below the output (video.render_scale): EASU scales it up to the output and
+// RCAS sharpens the result, in two full-screen passes into images of the output's size; the presentation then
+// copies that to the swapchain. Without push descriptors, or if anything fails to build, it is the smooth blit.
+struct FsrState {
+    std::atomic<bool>     enabled{false};
+    std::atomic<float>    sharpness{0.5f}; // 0 skips RCAS; 1 is RCAS at full strength
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout      layout = VK_NULL_HANDLE;
+    VkPipeline            easu = VK_NULL_HANDLE;
+    VkPipeline            rcas = VK_NULL_HANDLE;
+    VkSampler             sampler = VK_NULL_HANDLE;
+    VkFormat              format = VK_FORMAT_UNDEFINED;
+    bool                  failed = false;
+    bool                  logged = false;
+    Image                 upscaled;
+    Image                 sharpened;
+};
+
+FsrState g_fsr;
+
+void FsrDestroyImages() {
+    DestroyImage(g_fsr.upscaled);
+    DestroyImage(g_fsr.sharpened);
+}
+
+void FsrDestroy() {
+    FsrDestroyImages();
+    if (g_fsr.easu != VK_NULL_HANDLE) {
+        vkDestroyPipeline(g.device, g_fsr.easu, nullptr);
+    }
+    if (g_fsr.rcas != VK_NULL_HANDLE) {
+        vkDestroyPipeline(g.device, g_fsr.rcas, nullptr);
+    }
+    if (g_fsr.layout != VK_NULL_HANDLE) {
+        vkDestroyPipelineLayout(g.device, g_fsr.layout, nullptr);
+    }
+    if (g_fsr.set_layout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(g.device, g_fsr.set_layout, nullptr);
+    }
+    if (g_fsr.sampler != VK_NULL_HANDLE) {
+        vkDestroySampler(g.device, g_fsr.sampler, nullptr);
+    }
+    g_fsr.easu = g_fsr.rcas = VK_NULL_HANDLE;
+    g_fsr.layout = VK_NULL_HANDLE;
+    g_fsr.set_layout = VK_NULL_HANDLE;
+    g_fsr.sampler = VK_NULL_HANDLE;
+    g_fsr.format = VK_FORMAT_UNDEFINED;
+    g_fsr.failed = false;
+}
+
+VkShaderModule FsrShader(const uint32_t *code, size_t bytes) {
+    VkShaderModuleCreateInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = bytes;
+    info.pCode = code;
+    VkShaderModule module = VK_NULL_HANDLE;
+    return vkCreateShaderModule(g.device, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
+}
+
+bool FsrBuild(VkFormat format) {
+    if (g_fsr.set_layout == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding binding = {};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo set = {};
+        set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        set.bindingCount = 1;
+        set.pBindings = &binding;
+        if (vkCreateDescriptorSetLayout(g.device, &set, nullptr, &g_fsr.set_layout) != VK_SUCCESS) {
+            return false;
+        }
+        VkPushConstantRange        range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 * sizeof(float)};
+        VkPipelineLayoutCreateInfo layout = {};
+        layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layout.setLayoutCount = 1;
+        layout.pSetLayouts = &g_fsr.set_layout;
+        layout.pushConstantRangeCount = 1;
+        layout.pPushConstantRanges = &range;
+        if (vkCreatePipelineLayout(g.device, &layout, nullptr, &g_fsr.layout) != VK_SUCCESS) {
+            return false;
+        }
+        VkSamplerCreateInfo sampler = {};
+        sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sampler.magFilter = VK_FILTER_LINEAR;
+        sampler.minFilter = VK_FILTER_LINEAR;
+        sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler.maxLod = 0.0f;
+        if (vkCreateSampler(g.device, &sampler, nullptr, &g_fsr.sampler) != VK_SUCCESS) {
+            return false;
+        }
+    }
+    for (VkPipeline *pipeline : {&g_fsr.easu, &g_fsr.rcas}) {
+        if (*pipeline != VK_NULL_HANDLE) {
+            vkDestroyPipeline(g.device, *pipeline, nullptr);
+            *pipeline = VK_NULL_HANDLE;
+        }
+    }
+    VkShaderModule                       vert = FsrShader(fsr_vert, sizeof(fsr_vert));
+    VkShaderModule                       easu = FsrShader(fsr_easu_frag, sizeof(fsr_easu_frag));
+    VkShaderModule                       rcas = FsrShader(fsr_rcas_frag, sizeof(fsr_rcas_frag));
+    bool                                 built = vert != VK_NULL_HANDLE && easu != VK_NULL_HANDLE && rcas != VK_NULL_HANDLE;
+    VkPipelineVertexInputStateCreateInfo vertex_input = {};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo assembly = {};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport = {};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster = {};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample = {};
+    multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth = {};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    VkPipelineColorBlendAttachmentState blend_attachment = {};
+    blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                                      VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend = {};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &blend_attachment;
+    const VkDynamicState             dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic = {};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = dynamic_states;
+    VkPipelineRenderingCreateInfo rendering = {};
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &format;
+    for (int pass = 0; built && pass < 2; pass++) {
+        VkPipelineShaderStageCreateInfo stages[2] = {};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[0].pName = "main";
+        stages[1] = stages[0];
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = pass == 0 ? easu : rcas;
+        VkGraphicsPipelineCreateInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        info.pNext = &rendering;
+        info.stageCount = 2;
+        info.pStages = stages;
+        info.pVertexInputState = &vertex_input;
+        info.pInputAssemblyState = &assembly;
+        info.pViewportState = &viewport;
+        info.pRasterizationState = &raster;
+        info.pMultisampleState = &multisample;
+        info.pDepthStencilState = &depth;
+        info.pColorBlendState = &blend;
+        info.pDynamicState = &dynamic;
+        info.layout = g_fsr.layout;
+        built = vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &info, nullptr,
+                                          pass == 0 ? &g_fsr.easu : &g_fsr.rcas) == VK_SUCCESS;
+    }
+    for (VkShaderModule module : {vert, easu, rcas}) {
+        if (module != VK_NULL_HANDLE) {
+            vkDestroyShaderModule(g.device, module, nullptr);
+        }
+    }
+    g_fsr.format = format;
+    return built;
+}
+
+// Ready to upscale a source of this format to the swapchain's size, building what it needs on first use.
+bool FsrReady(VkFormat format) {
+    if (!g_fsr.enabled.load(std::memory_order_relaxed) || g_fsr.failed || g.cmd_push_descriptor_set == nullptr) {
+        return false;
+    }
+    if (g_fsr.format != format || g_fsr.easu == VK_NULL_HANDLE) {
+        if (!FsrBuild(format)) {
+            g_fsr.failed = true;
+            kz::Logf(kz::LogLevel::Warning, "gfx", "FSR: pipelines failed to build; upscaling stays smooth");
+            return false;
+        }
+    }
+    const VkExtent2D extent = g.swapchain.extent;
+    if (g_fsr.upscaled.width != extent.width || g_fsr.upscaled.height != extent.height ||
+        g_fsr.upscaled.format != format) {
+        if (g_fsr.upscaled.image != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(g.device);
+        }
+        FsrDestroyImages();
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        g_fsr.upscaled = CreateImage(extent.width, extent.height, 1, format, usage);
+        g_fsr.sharpened = CreateImage(extent.width, extent.height, 1, format, usage);
+    }
+    if (!g_fsr.logged) {
+        g_fsr.logged = true;
+        kz::Logf(kz::LogLevel::Info, "gfx", "FSR: upscaling to {}x{}", extent.width, extent.height);
+    }
+    return true;
+}
+
+void FsrPass(VkCommandBuffer cmd, VkPipeline pipeline, Image &input, Image &output, const float (&constants)[16]) {
+    Transition(cmd, input, RestState(input));
+    Transition(cmd, output, {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT});
+    VkRenderingAttachmentInfo attachment = {};
+    attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    attachment.imageView = output.view;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering = {};
+    rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    rendering.renderArea = {
+        {0,            0            },
+        {output.width, output.height}
+    };
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &attachment;
+    vkCmdBeginRendering(cmd, &rendering);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkViewport viewport = {0.0f, 0.0f, static_cast<float>(output.width), static_cast<float>(output.height), 0.0f, 1.0f};
+    const VkRect2D   scissor = {
+        {0,            0            },
+        {output.width, output.height}
+    };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    VkDescriptorImageInfo image = {g_fsr.sampler, input.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet  write = {};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image;
+    g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &write);
+    vkCmdPushConstants(cmd, g_fsr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), constants);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+}
+
+// Records EASU, then RCAS unless sharpening is off; returns the image holding the output-sized result.
+Image &FsrUpscale(VkCommandBuffer cmd, Image &source) {
+    KZ_PROFILE_GPU_ZONE(cmd, "Kazarov FSR");
+    const float in_w = static_cast<float>(source.width);
+    const float in_h = static_cast<float>(source.height);
+    const float out_w = static_cast<float>(g.swapchain.extent.width);
+    const float out_h = static_cast<float>(g.swapchain.extent.height);
+    const float easu[16] = {
+        in_w / out_w,
+        in_h / out_h,
+        0.5f * in_w / out_w - 0.5f,
+        0.5f * in_h / out_h - 0.5f, // con0
+        1.0f / in_w,
+        1.0f / in_h,
+        1.0f / in_w,
+        -1.0f / in_h, // con1
+        -1.0f / in_w,
+        2.0f / in_h,
+        1.0f / in_w,
+        2.0f / in_h, // con2
+        0.0f,
+        4.0f / in_h,
+        0.0f,
+        0.0f, // con3
+    };
+    FsrPass(cmd, g_fsr.easu, source, g_fsr.upscaled, easu);
+    const float strength = std::clamp(g_fsr.sharpness.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    if (strength <= 0.0f) {
+        return g_fsr.upscaled;
+    }
+    // RCAS's sharpness is in stops below full strength: 2 stops (a quarter) at the weakest setting.
+    const float rcas[16] = {std::exp2(-(1.0f - strength) * 2.0f)};
+    FsrPass(cmd, g_fsr.rcas, g_fsr.upscaled, g_fsr.sharpened, rcas);
+    return g_fsr.sharpened;
+}
+
+void FsrSetUpscaler(bool fsr, float sharpness) {
+    g_fsr.enabled.store(fsr, std::memory_order_relaxed);
+    g_fsr.sharpness.store(sharpness, std::memory_order_relaxed);
+}
+
 void PresentImage(Frame &frame, VkCommandBuffer cmd, Image &source) {
     AssertDeviceThread(__func__);
     KZ_PROFILE_ZONE("Kazarov PresentImage");
@@ -4503,14 +4802,17 @@ void PresentImage(Frame &frame, VkCommandBuffer cmd, Image &source) {
         BeginCommands(cmd);
     }
     VkImage swapchain = g.swapchain.images[g.image_index];
-    Transition(cmd, source, TransferSrc());
+    // A main raster capped below the output (video.render_scale) is scaled up by FSR where it is on, else smoothly.
+    const bool smaller = source.width != g.swapchain.extent.width || source.height != g.swapchain.extent.height;
+    Image     &shown = smaller && FsrReady(source.format) ? FsrUpscale(cmd, source) : source;
+    Transition(cmd, shown, TransferSrc());
     // Chained to the acquire semaphore, which the submit waits on at the transfer stage.
     SwapchainBarrier(cmd, swapchain, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_NONE,
                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkImageBlit region = {};
     region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.srcOffsets[1] = {static_cast<int32_t>(source.width), static_cast<int32_t>(source.height), 1};
+    region.srcOffsets[1] = {static_cast<int32_t>(shown.width), static_cast<int32_t>(shown.height), 1};
     region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.dstOffsets[1] = {static_cast<int32_t>(g.swapchain.extent.width),
                             static_cast<int32_t>(g.swapchain.extent.height), 1};
@@ -4518,9 +4820,14 @@ void PresentImage(Frame &frame, VkCommandBuffer cmd, Image &source) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, g.timestamp_pool,
                              g.frame_slot * kFrameTimestampQueryCount + 3);
     }
-    {
+    const bool upscaled = shown.width != g.swapchain.extent.width || shown.height != g.swapchain.extent.height;
+    if (upscaled) {
+        KZ_PROFILE_GPU_ZONE(cmd, "Kazarov swapchain upscale");
+        vkCmdBlitImage(cmd, shown.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchain,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+    } else {
         KZ_PROFILE_GPU_ZONE(cmd, "Kazarov swapchain blit");
-        CopyOrBlitWhole(cmd, source.image, source.format, {source.width, source.height}, swapchain, g.swapchain.format,
+        CopyOrBlitWhole(cmd, shown.image, shown.format, {shown.width, shown.height}, swapchain, g.swapchain.format,
                         g.swapchain.extent, region);
     }
     const uint64_t marker_sequence = WritePresentMarker(cmd, swapchain);
@@ -4528,6 +4835,9 @@ void PresentImage(Frame &frame, VkCommandBuffer cmd, Image &source) {
                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE);
     ToRest(cmd, source);
+    if (&shown != &source) {
+        ToRest(cmd, shown);
+    }
     CloseTimestamps(cmd, true);
     Check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
@@ -4799,6 +5109,8 @@ void CloseListFrame(bool canonical, bool present, const CanonicalCommitTransacti
 }
 
 } // namespace detail
+
+void SetUpscaler(bool fsr, float sharpness) { detail::FsrSetUpscaler(fsr, sharpness); }
 
 bool BeginFrame() {
     // Read on the game thread: the worker must not look at the list the game thread records.
@@ -5200,5 +5512,20 @@ void SetRenderScale(float scale) {
         RecreateRenderTargets();
     });
 }
+
+void SetMainHeightLimit(uint32_t limit) {
+    const bool recording = RecordingCalls();
+    RunOnRenderThread([&] {
+        if (limit == g.config.main_height_limit || g.in_frame || recording || g.canonical_commit_pending) {
+            return;
+        }
+        g.config.main_height_limit = limit;
+        if (g.device != VK_NULL_HANDLE && g.swapchain.handle != VK_NULL_HANDLE) {
+            SyncMainTargets();
+        }
+    });
+}
+
+uint32_t MainHeightLimit() { return g.config.main_height_limit; }
 
 } // namespace gfx

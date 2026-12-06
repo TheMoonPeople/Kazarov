@@ -219,6 +219,8 @@ InputKeyboardMouse                                           g_scripted;
 #ifdef KZ_TOUCH_OVERLAY
 // The on-screen gamepad (InputSetTouchOverlay) and whether it is shown.
 InputTouchOverlayState g_touch_overlay;
+float                  g_touch_look_yaw = 0.0f;
+float                  g_touch_look_pitch = 0.0f;
 bool                   g_touch_overlay_visible = true;
 #endif
 // The mouse is a menu's pointer (InputSetMenuMouse); the motion it has gathered for it.
@@ -1149,6 +1151,9 @@ void InputHandleEvent(const SDL_Event &event) {
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             g_mouse_look_total = {0, 0, g_mouse_look_total.epoch + 1};
+#ifdef KZ_TOUCH_OVERLAY
+            g_touch_look_yaw = g_touch_look_pitch = 0.0f;
+#endif
             g_keys.fill(false);
             g_mouse_look.yaw = g_mouse_look.pitch = 0.0f;
             g_mouse_look.zoom = 0.0f;
@@ -1205,6 +1210,14 @@ void InputLatchPad(int pad) {
     std::uint64_t read = g_mouse_look.read + 1;
     g_mouse_look = MouseLookFromMotion(dx, dy);
     g_mouse_look.read = read;
+#ifdef KZ_TOUCH_OVERLAY
+    // Swipe look is already in radians and keeps its own direction, whatever the mouse's inversion.
+    if (!g_override[0] && !g_menu_mouse && static_cast<double>(ticks) <= kMouseLookMaxGapSeconds * ClockTickRate()) {
+        g_mouse_look.yaw += g_touch_look_yaw;
+        g_mouse_look.pitch += g_touch_look_pitch;
+    }
+    g_touch_look_yaw = g_touch_look_pitch = 0.0f;
+#endif
     g_mouse_look_total.yaw += g_mouse_look.yaw;
     g_mouse_look_total.pitch += g_mouse_look.pitch;
     // Menus take the live wheel themselves. Everything else drains it each pad read, including
@@ -1306,6 +1319,10 @@ InputMouseLookTotal InputPeekMouseLookTotal() {
         const auto pending = MouseLookFromMotion(dx, dy);
         total.yaw += pending.yaw;
         total.pitch += pending.pitch;
+#ifdef KZ_TOUCH_OVERLAY
+        total.yaw += g_touch_look_yaw;
+        total.pitch += g_touch_look_pitch;
+#endif
     }
     return total;
 }
@@ -1334,6 +1351,13 @@ void InputSetTouchOverlay(const InputTouchOverlayState &state) {
 }
 
 bool InputTouchOverlayVisible() { return g_touch_overlay_visible; }
+
+void InputAddTouchLook(float yaw, float pitch) {
+    if (std::isfinite(yaw) && std::isfinite(pitch) && !g_menu_mouse) {
+        g_touch_look_yaw += yaw;
+        g_touch_look_pitch += pitch;
+    }
+}
 #endif
 
 const InputPadState &InputGetPad(int pad) {

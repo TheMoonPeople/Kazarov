@@ -9,13 +9,22 @@
 
 #include "kazarov/log.hpp"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
 namespace {
 
 using SteadyClock = std::chrono::steady_clock;
 
 // sleep_until wakes late by the scheduler's slack and wake-up latency, so the
 // sleep ends this far ahead of the deadline and the rest is spun.
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// On a phone the spin is heat and battery for every tick; iOS wakes a sleeping thread within a fraction of this.
+constexpr auto kSpinMargin = std::chrono::microseconds(300);
+#else
 constexpr auto kSpinMargin = std::chrono::microseconds(1500);
+#endif
 
 struct ClockState {
     double                  hertz = 60.0;
